@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { databases, ID, Permission, Role, Query } from '../lib/appwrite';
+import RfidScan from '../components/RfidScan';
+import LoansTab from '../components/LoansTab';
 import './Catalog.css';
+
 
 const DATABASE_ID = import.meta.env.VITE_APPWRITE_DATABASE_ID;
 const BOOKS_COLLECTION_ID = import.meta.env.VITE_APPWRITE_BOOKS_COLLECTION_ID;
@@ -26,6 +29,21 @@ export default function Catalog() {
     rfid: '',
     ownerName: 'You',
   });
+
+	// Default 14-day due date in YYYY-MM-DD format for <input type="date" />
+	const getDefaultDueDate = () => {
+	  const date = new Date();
+	  date.setDate(date.getDate() + 14);
+	  return date.toISOString().split('T')[0];
+	};
+
+	// Checkout prompt modal state
+	const [checkoutItem, setCheckoutItem] = useState(null);
+	const [checkoutForm, setCheckoutForm] = useState({
+	  borrowerName: user?.name || 'You',
+	  dueDate: getDefaultDueDate(),
+	});
+	const [checkingOut, setCheckingOut] = useState(false);
 
   // Load items from Appwrite
   useEffect(() => {
@@ -132,25 +150,101 @@ export default function Catalog() {
   };
 
   // Toggle Available <-> Checked Out status
-  const handleToggleStatus = async (item) => {
-    const nextStatus = item.status === 'available' ? 'checked_out' : 'available';
-    const nextBorrower = nextStatus === 'checked_out' ? user.$id : '';
-    try {
-      const updated = await databases.updateDocument(
-        DATABASE_ID,
-        BOOKS_COLLECTION_ID,
-        item.$id,
-        { status: nextStatus, borrowerId: nextBorrower }
-      );
-      setItems((prev) =>
-        prev.map((doc) => (doc.$id === item.$id ? updated : doc))
-      );
-    } catch (err) {
-      alert(err.message);
-    } 
+	// Open checkout modal if Available; return immediately if Checked Out
+	const handleToggleStatus = async (item) => {
+	  if (item.status === 'available') {
+		setCheckoutForm({
+		  borrowerName: user?.name || 'You',
+		  dueDate: getDefaultDueDate(),
+		});
+		setCheckoutItem(item);
+		return;
+	  }
+
+	  // Return item to shelf
+	  try {
+		const updated = await databases.updateDocument(
+		  DATABASE_ID,
+		  BOOKS_COLLECTION_ID,
+		  item.$id,
+		  {
+			status: 'available',
+			borrowerId: '',
+			borrowerName: '',
+			dueDate: '',
+		  }
+		);
+		setItems((prev) =>
+		  prev.map((doc) => (doc.$id === item.$id ? updated : doc))
+		);
+	  } catch (err) {
+		alert(err.message);
+	  }
 	};
+
+	// Confirm checkout with borrower name and due date
+	const handleConfirmCheckout = async (e) => {
+	  e.preventDefault();
+	  if (!checkoutItem) return;
+	  setCheckingOut(true);
+
+	  const borrower = checkoutForm.borrowerName.trim() || 'You';
+	  const formattedDue = checkoutForm.dueDate
+		? new Date(`${checkoutForm.dueDate}T00:00:00`).toLocaleDateString(
+			undefined,
+			{ month: 'short', day: 'numeric', year: 'numeric' }
+		  )
+		: '';
+
+	  // Track under My Borrows if checked out to yourself
+	  const isSelf =
+		borrower.toLowerCase() === 'you' ||
+		(user?.name && borrower.toLowerCase() === user.name.toLowerCase());
+
+	  try {
+		const updated = await databases.updateDocument(
+		  DATABASE_ID,
+		  BOOKS_COLLECTION_ID,
+		  checkoutItem.$id,
+		  {
+			status: 'checked_out',
+			borrowerId: isSelf ? user.$id : '',
+			borrowerName: borrower,
+			dueDate: formattedDue,
+		  }
+		);
+		setItems((prev) =>
+		  prev.map((doc) => (doc.$id === checkoutItem.$id ? updated : doc))
+		);
+		setCheckoutItem(null);
+	  } catch (err) {
+		alert(err.message);
+	  } finally {
+		setCheckingOut(false);
+	  }
+	};
+
 	return (
     <div className="catalog-shell">
+		{activeTab === 'scan' ? (
+			<RfidScan
+			items={items}
+			onToggleStatus={handleToggleStatus}
+			onRegisterNewTag={(scannedRfid) => {
+				setForm((prev) => ({ ...prev, rfid: scannedRfid }));
+				setShowAddModal(true);
+          }}
+        />
+      ) : 
+		activeTab === 'loans' ? (
+			<LoansTab
+			items={items}
+			currentUser={user}
+			onReturnItem={handleToggleStatus}
+     />
+   ) :
+	  (
+        <>
       {/* Header */}
       <header className="catalog-header">
         <div>
@@ -302,7 +396,9 @@ export default function Catalog() {
           </section>
         ))
       )}
-
+		</>
+		)}
+		
       {/* Floating + Button */}
       <button
         type="button"
@@ -401,7 +497,68 @@ export default function Catalog() {
           </form>
         </div>
       )}
-    </div>
+    
+	   {/* Checkout Borrower Prompt Modal */}
+   {checkoutItem && (
+     <div
+       className="modal-backdrop"
+       onClick={() => setCheckoutItem(null)}
+     >
+       <form
+         className="modal-card"
+         onClick={(e) => e.stopPropagation()}
+         onSubmit={handleConfirmCheckout}
+       >
+         <h3>Check Out Item</h3>
+         <p className="catalog-subtitle" style={{ margin: '0 0 4px' }}>
+           {checkoutItem.title} ({checkoutItem.rfid})
+         </p>
+
+         <label className="scan-entry-label" style={{ marginBottom: 0 }}>
+           Borrower Name
+         </label>
+         <input
+           type="text"
+           placeholder="e.g. You, Sarah, Alex"
+           value={checkoutForm.borrowerName}
+           onChange={(e) =>
+             setCheckoutForm({ ...checkoutForm, borrowerName: e.target.value })
+           }
+           required
+         />
+
+         <label className="scan-entry-label" style={{ marginBottom: 0 }}>
+           Due Date
+         </label>
+         <input
+           type="date"
+           value={checkoutForm.dueDate}
+           onChange={(e) =>
+             setCheckoutForm({ ...checkoutForm, dueDate: e.target.value })
+           }
+           required
+         />
+
+         <div className="modal-actions">
+           <button
+             type="button"
+             className="pill"
+             onClick={() => setCheckoutItem(null)}
+           >
+             Cancel
+           </button>
+           <button
+             type="submit"
+             className="pill active-group"
+             disabled={checkingOut}
+           >
+             {checkingOut ? 'Saving...' : 'Confirm Checkout'}
+           </button>
+         </div>
+       </form>
+     </div>
+   )}
+</div>
   );
 }
 
